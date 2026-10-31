@@ -232,7 +232,11 @@
 
           // ── 主路径：包装创建 ───────────────────────────────────────────────
           const originalCreate = sessions.create
-          const create = (request) => originalCreate.call(sessions, choose(request))
+          let createCalls = 0
+          const create = (request) => {
+            createCalls += 1
+            return originalCreate.call(sessions, choose(request))
+          }
           let wrapped = false
           try {
             sessions.create = create
@@ -250,6 +254,9 @@
               package: PACKAGE_NAME,
               get wrapped() {
                 return sessions.create === create
+              },
+              get createCalls() {
+                return createCalls
               },
               roster: () => ({
                 ready: roster.ready,
