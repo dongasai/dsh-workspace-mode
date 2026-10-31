@@ -1,0 +1,10 @@
+# 工作区模式继承（@dongasai/dsh-workspace-mode）
+#
+# 纯 Client：Host 半边只有空 apply()，全部行为在浏览器半边 client.js。
+# 浏览器半边由 dsh-client-modules 扫描同一行的 dsh.client 得到。
+#
+# 不注册任何 Host 服务、不读配置：v1 的判定参数是 client.js 里的常量
+# （Client 半边的 boot 行只带 name，拿不到 profile 行的 config）。
+- insert:
+    - id: workspace-mode
+      name: '@dongasai/dsh-workspace-mode'
