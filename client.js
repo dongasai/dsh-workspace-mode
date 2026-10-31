@@ -280,7 +280,13 @@
 
           ctx.effect(() => () => {
             disposed = true
-            if (sessions.create === create) sessions.create = originalCreate
+            // 卸载路径不抛错：HMR 替换整个 combo 时，任何一个 disposer 抛错都会
+            // 冒到 Cordis 的 dispose 上，表现为一次无关的「会话打开失败」。
+            try {
+              if (sessions.create === create) sessions.create = originalCreate
+            } catch (error) {
+              debug('还原 sessions.create 失败', error)
+            }
             try {
               delete window.__dshWorkspaceMode
             } catch (error) {
