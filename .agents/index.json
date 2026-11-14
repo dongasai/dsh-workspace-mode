@@ -1,0 +1,25 @@
+{
+  "ts": "2026-10-31T22:15:45+0800",
+  "root": ".",
+  "totalFiles": 8,
+  "scannedFiles": 8,
+  "coveragePct": 100,
+  "modules": [
+    {
+      "path": ".",
+      "name": "@dongasai/dsh-workspace-mode",
+      "type": "dsh-plugin",
+      "role": "workspace-mode inheritance plugin",
+      "hasTests": true,
+      "testFiles": ["probe/probe.mjs"],
+      "entry": ["index.js", "client.js"],
+      "important": ["client.js", "index.js", "cordis.patch.yml", "package.json", "probe/probe.mjs", "README.md"]
+    }
+  ],
+  "ignored": {
+    "rules": ["node_modules/**",".git/**",".github/**","dist/**","build/**",".next/**","__pycache__/**","*.lock","*.log","*.bin","*.pdf","*.png","*.jpg","*.jpeg","*.gif","*.mp4","*.zip","*.tar","*.gz"],
+    "top": []
+  },
+  "truncated": false,
+  "gaps": []
+}

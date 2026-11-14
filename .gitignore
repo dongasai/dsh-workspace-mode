@@ -1,0 +1,16 @@
+# 依赖与构建产物（本插件零依赖、无构建，只为以防）
+node_modules/
+.npm-cache/
+package-lock.json
+pnpm-lock.yaml
+dist/
+
+# 探针残留
+.probe-tmp/
+.probe-env/
+*.tmp
+
+# 编辑器 / 系统垃圾
+.DS_Store
+*.swp
+*~
