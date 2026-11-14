@@ -3,6 +3,11 @@
   "version": "0.2.0",
   "private": true,
   "license": "MIT",
+  "author": "dongasai",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dongasai/dsh-workspace-mode.git"
+  },
   "type": "module",
   "description": "Workspace mode inheritance: a new session's Agent preset defaults to the mode its workspace's recent sessions used.",
   "meta": {
