@@ -3,26 +3,35 @@
  *
  * **工作区模式继承 —— 浏览器半边**
  *
- * 目标：打开工作区、新会话窗口出现时，模式控件（Agent 预设 chip）默认选中的是
- * 该工作区最近会话用的模式，而不是 profile 全局默认。
+ * 目标：打开工作区、新会话窗口出现时，模式控件（Agent 预设 chip）与权限控件
+ * （权限 chip）默认选中的是该工作区最近会话用的值，而不是 profile 全局默认。
  *
  * 两条路径：
  *
- * 1. **主路径：包装 `ctx.sessions.create`。** 官方 Web 端新建会话只有这一条链路：
- *    `uiWorkspace.startSession/openWorkspace → connectBlank → createInWorkspace →
- *    ctx.sessions.create({ workspaceId, sessionId?, agentPreset? })`。
+ * 1. **模式：包装 `ctx.sessions.create` 传 `agentPreset`。** 官方 Web 端新建会话只有
+ *    这一条链路：`uiWorkspace.startSession/openWorkspace → connectBlank →
+ *    createInWorkspace → ctx.sessions.create({ workspaceId, sessionId?, agentPreset? })`。
  *    请求里没带 `agentPreset` 时补上继承值，空白会话从出生就是继承模式，
  *    chip 第一帧显示的就是它，不存在「先默认再跳」。
- * 2. **兜底：旧空白回填。** 插件装上之前就存在的空白、以及重启时按记录恢复的
+ * 2. **权限：创建返回后发 `/permission <name>` 命令。** `sessions.create` 的入参里
+ *    没有任何权限字段（`SessionCreateRequest` 只有 workspaceId/cwd/sessionId/
+ *    agentPreset 四个），纯客户端唯一的写入口就是官方 `/permission` 斜杠命令：
+ *    `ctx.remote.commands.execute(id, '/permission x', [])` → 宿主 `apply()` 追加
+ *    `permission/preset` + `sandbox/mode` + `approval/policy`。命令在 `create` 兑现
+ *    之后才发（此时 agent 已物化，`commands/execute` 是 agent 作用域）。代价是权限
+ *    chip 可能先显示全局默认、随即变成继承值（模式没有这个闪烁）。
+ * 3. **兜底：旧空白回填。** 插件装上之前就存在的空白、以及重启时按记录恢复的
  *    默认空白，创建时注入管不到，用官方同一条 `remote.agentPresets.select`
- *    补一次（每个 blank 每页一次）。
+ *    与 `/permission` 各补一次（每个 blank 每页一次）。
  *
  * 约束：
  *
  * - 不碰 `conversation.hero.agentPreset` 槽位（单槽、官方已占，自注册即影子 UI）。
  * - 显式传了 `agentPreset` 的调用方一律透传（创造模式入口、自动指派等）。
- * - 用户在工作区里手选过模式的空白，复用时保留记录值，不覆盖。
- * - 卸载时还原 `create`；探针覆盖透传、还原与回填次数。
+ * - 用户在工作区里手选过模式 / 权限的空白，复用时保留记录值，不覆盖。
+ * - 自动选中的值会弹一行 3 秒提示（`已经自动选择 xx模式` / `已经自动选择 xx 权限`）；
+ *   提示只给新建会话，复用已有空白一律不弹。
+ * - 卸载时还原 `create` 并清掉提示条；探针覆盖透传、还原、写命令与回填次数。
  */
 ;(() => {
   /** 插件包名：`__ModuleLoader__.load` 的 id，与 package.json 的 name 逐字一致。 */
@@ -47,6 +56,183 @@
     includeArchived: false,
     /** 不参与继承的预设 id。 */
     excludePresets: [],
+    /** 是否连带继承权限预设（创建返回后发官方 `/permission` 命令）。 */
+    inheritPermissions: true,
+    /** 不参与权限继承的预设值（如 `danger-full-access` 想留人工确认就填进来）。 */
+    excludePermissions: [],
+  }
+
+  /**
+   * 权限预设的官方中文标签（与 `dsh-client-ui-permission-presets` 的
+   * `accessZh` 逐字一致；宿主自定义预设没有标签时退回宿主给的 name）。
+   */
+  const PERMISSION_LABELS = {
+    'read-only': '仅可查看',
+    'workspace-write': '工作区内修改',
+    'danger-full-access': '完全权限',
+    auto: '自动审查',
+  }
+
+  /**
+   * Agent 预设的内置中文标签（与 `dsh-client-ui-agent-preset` 的中文字典一致）。
+   * 内生预设不发布 `name`，展示名只存在于客户端字典里。
+   */
+  const PRESET_LABELS = {
+    standard: '标准模式',
+    ptc: 'PTC 模式',
+    minimal: '极简模式',
+    cordis: '创造模式',
+  }
+
+  /** 自动选择提示的停留时长（毫秒）；官方 Toast 默认也是 3 秒。 */
+  const TOAST_HOLD_MS = 3000
+
+  /** 提示淡出时长，与官方 Toast 的 fade 时长一致。 */
+  const TOAST_FADE_MS = 1000
+
+  /**
+   * 权限预设值 → 展示名。
+   * @param value - 预设机读值，如 `workspace-write`。
+   * @param names - catalog 里 `value → name` 的映射（宿主自定义名优先）。
+   * @returns 中文官方标签，其次宿主名，最后机读值。
+   */
+  function permissionLabel(value, names) {
+    if (typeof value !== 'string' || value === '') return ''
+    const custom = names && names.get ? names.get(value) : undefined
+    if (typeof custom === 'string' && custom !== '' && custom !== value) return custom
+    return PERMISSION_LABELS[value] || custom || value
+  }
+
+  /**
+   * Agent 预设 id → 展示名。
+   * @param value - 预设 id。
+   * @param names - roster 里 `id → name` 的映射（自命名预设优先）。
+   * @returns 内置中文标签，其次预设自带的 name，最后 id。
+   */
+  function presetLabel(value, names) {
+    if (typeof value !== 'string' || value === '') return ''
+    const custom = names && names.get ? names.get(value) : undefined
+    if (typeof custom === 'string' && custom !== '' && custom !== value) return custom
+    return PRESET_LABELS[value] || value
+  }
+
+  /**
+   * 模式提示文案：内置标签自带「模式」二字，自命名预设补上。
+   * @param label - 展示名。
+   * @returns 提示文案。
+   */
+  function modeNotice(label) {
+    return `已经自动选择 ${label}`
+  }
+
+  /**
+   * 权限提示文案。标签里没有「权限」二字时补上（`完全权限` 就不补）。
+   * @param label - 展示名。
+   * @returns 提示文案。
+   */
+  function permissionNotice(label) {
+    return `已经自动选择 ${label.indexOf('权限') === -1 ? `${label}权限` : label}`
+  }
+
+  /**
+   * 提示层：单例容器，多条竖排（与官方 Toast 同位置、同时长）。
+   *
+   * 纯 DOM，不引 React：本插件零构建、不 import Harness 包，官方 Toast 组件
+   * （`@deepseek-ai/dsh-client-ui-primitives`）只在 bundle 里，拿不到。
+   */
+  const NOTICE_HOST_ID = 'dsh-workspace-mode-notices'
+
+  /** 提示行的固定样式：位置、配色、圆角都与官方 Toast 对齐，取值全走 dsw 令牌。 */
+  const NOTICE_ROW_STYLE = {
+    boxSizing: 'border-box',
+    display: 'flex',
+    alignItems: 'center',
+    gap: '10px',
+    maxWidth: 'min(640px, calc(100vw - 48px))',
+    padding: '12px 16px',
+    borderRadius: 'var(--dsw-radius-lg, 12px)',
+    background: 'var(--dsw-alias-toast-bg, rgb(32, 33, 36))',
+    color: 'var(--dsw-alias-toast-label, #fff)',
+    font: '14px/22px var(--dsw-font-family, system-ui, -apple-system, sans-serif)',
+    boxShadow: 'var(--dsw-shadow-lv3, 0 8px 24px rgba(0, 0, 0, 0.24))',
+    pointerEvents: 'none',
+    opacity: '0',
+    transition: `opacity ${TOAST_FADE_MS}ms ease`,
+  }
+
+  /** 提示容器的固定样式：顶部居中，不挡点击。 */
+  const NOTICE_HOST_STYLE = {
+    position: 'fixed',
+    top: '40px',
+    left: '50%',
+    // 高过官方 gate（2147483000）：gate 是满屏透明层，提示必须压在它之上。
+    zIndex: '2147483001',
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: '8px',
+    transform: 'translateX(-50%)',
+    pointerEvents: 'none',
+  }
+
+  /**
+   * 取（或建）提示容器。
+   * @param doc - 宿主文档。
+   * @returns 容器元素；文档不具备 DOM 能力时返回 undefined。
+   */
+  function noticeHost(doc) {
+    if (!doc || typeof doc.createElement !== 'function') return undefined
+    const existing = doc.getElementById ? doc.getElementById(NOTICE_HOST_ID) : null
+    if (existing) return existing
+    if (!doc.body || typeof doc.body.appendChild !== 'function') return undefined
+    const host = doc.createElement('div')
+    host.id = NOTICE_HOST_ID
+    Object.assign(host.style, NOTICE_HOST_STYLE)
+    doc.body.appendChild(host)
+    return host
+  }
+
+  /**
+   * 弹一条自动选择提示，`TOAST_HOLD_MS` 后淡出，`TOAST_FADE_MS` 后移除。
+   *
+   * 不抛错：提示是纯附加效果，任何 DOM/定时器失败都不该影响建会话。
+   * @param text - 提示文案。
+   * @param env - 可选环境（`{ document, setTimeout }`），探针用；缺省走全局。
+   * @returns 提示元素；无法渲染时返回 undefined。
+   */
+  function showNotice(text, env) {
+    const doc = env && env.document ? env.document : typeof document === 'undefined' ? undefined : document
+    const later = env && env.setTimeout ? env.setTimeout : typeof setTimeout === 'function' ? setTimeout : undefined
+    if (!doc || !later || typeof text !== 'string' || text === '') return undefined
+    try {
+      const host = noticeHost(doc)
+      if (!host) return undefined
+      const row = doc.createElement('div')
+      row.setAttribute('role', 'status')
+      row.textContent = text
+      Object.assign(row.style, NOTICE_ROW_STYLE)
+      host.appendChild(row)
+      // 下一帧起透明度，触发 transition（首帧仍是 0，避免闪一下）。
+      later(() => {
+        row.style.opacity = '1'
+      }, 0)
+      later(() => {
+        row.style.opacity = '0'
+        later(() => {
+          try {
+            if (typeof row.remove === 'function') row.remove()
+            else if (host.removeChild) host.removeChild(row)
+            if (host.childNodes && host.childNodes.length === 0 && host.remove) host.remove()
+          } catch (error) {
+            debug('移除提示失败', error)
+          }
+        }, TOAST_FADE_MS)
+      }, TOAST_HOLD_MS)
+      return row
+    } catch (error) {
+      debug('弹提示失败', error)
+      return undefined
+    }
   }
 
   /**
@@ -132,6 +318,35 @@
   }
 
   /**
+   * 收集一个工作区里参与权限统计的会话。
+   *
+   * 与 {@link collectSamples} 同一套过滤（跳过空白、子代理、归档），只是读
+   * `projectionValues.permissions.currentValue`；返回形状刻意与模式样本一致
+   * （`preset` 槽位装权限预设值），好复用同一份投票实现。
+   * @param workspace - 工作区行（`{ sessionIds }`）。
+   * @param listState - 客户端会话列表快照（`{ byId }`）。
+   * @param archived - 归档会话 id 集合。
+   * @param includeArchived - 归档会话是否参与。
+   * @returns 按 updatedAt 降序的 `{ id, preset, updatedAt }` 数组。
+   */
+  function collectPermissionSamples(workspace, listState, archived, includeArchived) {
+    const out = []
+    const sessionIds = workspace && Array.isArray(workspace.sessionIds) ? workspace.sessionIds : []
+    for (const id of sessionIds) {
+      const row = listState && listState.byId ? listState.byId[id] : undefined
+      if (!row || row.blank) continue
+      if (row.origin === 'subagent') continue
+      if (!includeArchived && archived && archived.has(id)) continue
+      const permissions = row.projectionValues && row.projectionValues.permissions
+      const value = permissions && permissions.currentValue
+      if (typeof value !== 'string' || value === '') continue
+      out.push({ id, preset: value, updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : 0 })
+    }
+    out.sort((a, b) => b.updatedAt - a.updatedAt)
+    return out
+  }
+
+  /**
    * 创建请求 → 工作区行：workspaceId 优先，其次 cwd 与登记路径精确相等。
    * @param request - `sessions.create` 的请求。
    * @param workspaceState - 客户端工作区快照（`{ items }`）。
@@ -160,7 +375,12 @@
         name: 'workspace-mode',
         // `remote` 必须一起注入：只注入 `remote.agentPresets` 时，取 `ctx.remote`
         // 会在 apply 里抛错（Cordis 按注入声明放行服务属性）。
-        inject: ['sessions', 'workspaces', 'remote', 'remote.agentPresets'],
+        inject: [
+          'sessions',
+          'workspaces',
+          'remote',
+          'remote.agentPresets',
+        ],
         /**
          * 装创建补值 + 旧空白回填。
          * @param ctx - Client Cordis 上下文。
@@ -175,9 +395,57 @@
             debug('remote.agentPresets 不可用', error)
           }
 
+          /**
+           * 读一个 `remote.<namespace>` 服务，读不到就返回 undefined。
+           *
+           * 刻意不用 `inject` 声明这两个命名空间：Cordis 的 inject 是硬依赖，
+           * 服务不存在时整个插件会一直挂起等它，连带模式继承一起失效。权限是
+           * 附加能力，缺了就只少这一路。`ctx.get` 是不受 inject 限制的读取
+           * （非严格模式下连未激活的实现也能拿到，正好用于「装了就接上」）。
+           * @param namespace - 命名空间名，如 `commands`。
+           * @returns 命名空间服务，或 undefined。
+           */
+          const remoteOf = (namespace) => {
+            try {
+              if (typeof ctx.get === 'function') {
+                const service = ctx.get(`remote.${namespace}`, false)
+                if (service) return service
+              }
+            } catch (error) {
+              debug(`ctx.get(remote.${namespace}) 失败`, error)
+            }
+            try {
+              const remote = ctx.remote
+              return remote ? remote[namespace] : undefined
+            } catch (error) {
+              debug(`remote.${namespace} 不可用`, error)
+              return undefined
+            }
+          }
+
           let disposed = false
-          /** roster 快照：默认预设 id 与可用集合（broken 的不参与继承）。 */
-          let roster = { ready: false, defaultId: undefined, ids: new Set() }
+          /** roster 快照：默认预设 id、可用集合（broken 的不参与继承）与自命名映射。 */
+          let roster = { ready: false, defaultId: undefined, ids: new Set(), names: new Map() }
+          /**
+           * 权限目录快照：默认预设、可继承集合（`defaultOptions`，天然排除
+           * `auto` 与 `custom`）与展示名映射。
+           */
+          let permCatalog = {
+            ready: false,
+            defaultPreset: undefined,
+            values: new Set(),
+            names: new Map(),
+          }
+          /** 发出的 `/permission` 写命令次数（诊断用）。 */
+          let permissionWrites = 0
+          /**
+           * 回填「做过就记下」的集合，模式与权限各一份。
+           *
+           * 分开是因为 roster 与权限目录是两条独立的异步读取，先后到达；用一个
+           * 集合会让先到的路径把后到的路径一并锁死。声明放在最前面（`create`
+           * 与 `backfill` 都要用）。
+           */
+          const handled = { mode: new Set(), permission: new Set() }
 
           /**
            * 读一个会话当前记录的预设。
@@ -188,6 +456,87 @@
             const row = sessions.list.getSnapshot().byId[sessionId]
             const value = row && row.projectionValues && row.projectionValues.agentPreset
             return typeof value === 'string' ? value : undefined
+          }
+
+          /**
+           * 读一个会话当前记录的权限预设。
+           * @param sessionId - 会话 id。
+           * @returns 权限预设值（`currentValue`），或 undefined。
+           */
+          const permissionOf = (sessionId) => {
+            const row = sessions.list.getSnapshot().byId[sessionId]
+            const permissions = row && row.projectionValues && row.projectionValues.permissions
+            const value = permissions && permissions.currentValue
+            return typeof value === 'string' && value !== '' ? value : undefined
+          }
+
+          /**
+           * 算一个工作区要继承的权限预设。
+           *
+           * 投票逻辑与模式完全一致（同一份 `pickInherited`），只是样本来自
+           * `permissions.currentValue`；候选集用 catalog 的 `defaultOptions`
+           * ——它天然不含 `auto`（需活体集成）与 `custom`（不对应任何预设）。
+           * @param workspace - 工作区行。
+           * @returns 继承的权限预设值，或 undefined。
+           */
+          const inheritedPermissionFor = (workspace) => {
+            if (!OPTIONS.inheritPermissions || !permCatalog.ready) return undefined
+            const workspaceState = workspaces.list.getSnapshot()
+            const listState = sessions.list.getSnapshot()
+            const archived = new Set(workspaceState.archivedSessionIds || [])
+            const samples = collectPermissionSamples(workspace, listState, archived, OPTIONS.includeArchived)
+            return pickInherited(samples, {
+              window: OPTIONS.window,
+              strategy: OPTIONS.strategy,
+              minSamples: OPTIONS.minSamples,
+              excludePresets: OPTIONS.excludePermissions,
+              roster: permCatalog.values,
+            })
+          }
+
+          /**
+           * 把继承的权限预设写到刚建好的会话上。
+           *
+           * 客户端没有 `permissionPresets/set` 这类 Remote，唯一写入口是官方
+           * `/permission` 命令：宿主 handler 会追加 `permission/preset` +
+           * `sandbox/mode` + `approval/policy`。`commands/execute` 是 agent 作用域，
+           * 所以只能在 `create` 兑现之后发。失败只记日志：会话已经建出来了，
+           * 权限停在全局默认即可，不能让创建翻车。
+           * @param sessionId - 目标会话。
+           * @param value - 权限预设值。
+           * @returns 写命令的 promise。
+           */
+          const applyPermission = (sessionId, value) => {
+            if (typeof sessionId !== 'string' || sessionId === '') return Promise.resolve(false)
+            if (typeof value !== 'string' || value === '') return Promise.resolve(false)
+            const commands = remoteOf('commands')
+            if (!commands || typeof commands.execute !== 'function') {
+              debug('remote.commands 不可用，跳过权限继承')
+              return Promise.resolve(false)
+            }
+            permissionWrites += 1
+            return Promise.resolve()
+              .then(() => commands.execute(sessionId, `/permission ${value}`, []))
+              .then((result) => {
+                if (!result || !result.ok) {
+                  debug('权限写入被拒', result && result.error)
+                  return false
+                }
+                const value2 = result.value
+                if (value2 === undefined) {
+                  debug('宿主没有提供 /permission 命令')
+                  return false
+                }
+                if (value2.result && value2.result.kind === 'error') {
+                  debug('权限写入失败', value2.result.text)
+                  return false
+                }
+                return true
+              })
+              .catch((error) => {
+                debug('权限写入抛错', error)
+                return false
+              })
           }
 
           /**
@@ -233,9 +582,60 @@
           // ── 主路径：包装创建 ───────────────────────────────────────────────
           const originalCreate = sessions.create
           let createCalls = 0
-          const create = (request) => {
+          /**
+           * 包装后的创建：先补 `agentPreset`，兑现后再补权限并弹提示。
+           *
+           * 权限不能进请求（`SessionCreateRequest` 没有权限字段），只能在
+           * `create` 兑现后发命令；因此这里 `await` 写命令再返回，让调用方看到
+           * 权限落定后的会话（代价是多一次往返）。
+           * @param request - 原始创建请求。
+           * @returns 原始返回值（会话 id）。
+           */
+          const create = async (request) => {
             createCalls += 1
-            return originalCreate.call(sessions, choose(request))
+            const workspace = workspaceOf(request, workspaces.list.getSnapshot())
+            const given = request && typeof request === 'object' ? request.agentPreset : undefined
+            const listed = request && typeof request === 'object' ? presetOf(request.sessionId) : undefined
+            // 不包装时 chip 会显示的值：显式传入 > 空白记录 > 全局默认。
+            const before =
+              typeof given === 'string' ? given : typeof listed === 'string' ? listed : roster.defaultId
+            const applied = choose(request)
+            const after =
+              applied && typeof applied.agentPreset === 'string' ? applied.agentPreset : before
+            // 只有我们真的改了（且调用方没显式给值）才提示：原样带上的记录值不提示，
+            // 因为它在这之前就已经显示在 chip 上了。
+            const autoMode = typeof given !== 'string' && typeof after === 'string' && after !== before ? after : undefined
+            // 提示只给「新出生」的会话：请求里带 `sessionId` 就是复用已有空白，
+            // 那种情况下 chip 早就显示着值，用户不需要再被告知一次（用户 2026-11-14
+            // 明确要求「只在新建会话时弹，复用一律不弹」）。
+            const announcing =
+              !(request && typeof request === 'object' && typeof request.sessionId === 'string')
+            const result = await originalCreate.call(sessions, applied)
+            // 复用空白时返回值就是那个空白 id；新建时才只有返回值可用。
+            const sessionId =
+              request && typeof request === 'object' && typeof request.sessionId === 'string'
+                ? request.sessionId
+                : typeof result === 'string'
+                  ? result
+                  : undefined
+            if (autoMode !== undefined && announcing) {
+              showNotice(modeNotice(presetLabel(autoMode, roster.names)))
+            }
+            if (!workspace || typeof sessionId !== 'string' || sessionId === '') return result
+            // 复用空白且它记录着非默认权限 → 用户手选过，不覆盖。
+            // 注意不能拿「新会话的权限」当判据：宿主 `pinInitialPermission` 在创建时
+            // 就把全局默认写进去了，那永远是个具体值。
+            const reused = request && request.sessionId !== undefined ? permissionOf(request.sessionId) : undefined
+            if (typeof reused === 'string' && reused !== permCatalog.defaultPreset) return result
+            // 兜底路径刚给这个空白写过，就别再发一遍同一条命令。
+            if (handled.permission.has(sessionId)) return result
+            const inheritedPermission = inheritedPermissionFor(workspace)
+            if (!inheritedPermission || inheritedPermission === permCatalog.defaultPreset) return result
+            const written = await applyPermission(sessionId, inheritedPermission)
+            // 记一笔：兜底路径别对同一个会话再发一遍。
+            handled.permission.add(sessionId)
+            if (written && announcing) showNotice(permissionNotice(permissionLabel(inheritedPermission, permCatalog.names)))
+            return result
           }
           let wrapped = false
           try {
@@ -258,10 +658,23 @@
               get createCalls() {
                 return createCalls
               },
+              get permissionWrites() {
+                return permissionWrites
+              },
+              /** 两个附加 Remote 命名空间是否接上了（权限那一路的前置条件）。 */
+              remotes: () => ({
+                commands: typeof (remoteOf('commands') || {}).execute === 'function',
+                permissionPresets: typeof (remoteOf('permissionPresets') || {}).catalog === 'function',
+              }),
               roster: () => ({
                 ready: roster.ready,
                 defaultId: roster.defaultId,
                 ids: Array.from(roster.ids),
+              }),
+              permissions: () => ({
+                ready: permCatalog.ready,
+                defaultPreset: permCatalog.defaultPreset,
+                values: Array.from(permCatalog.values),
               }),
               workspaces: () => {
                 const state = workspaces.list.getSnapshot()
@@ -270,9 +683,18 @@
                   path: item.path,
                   title: item.title,
                   inherited: inheritedFor(item),
+                  inheritedPermission: inheritedPermissionFor(item),
                 }))
               },
               preview: (request) => choose(request),
+              /** 预览一次创建会落下的权限（不会真的写）。 */
+              previewPermission: (request) => {
+                const workspace = workspaceOf(request, workspaces.list.getSnapshot())
+                if (!workspace) return undefined
+                const listed = request && request.sessionId !== undefined ? permissionOf(request.sessionId) : undefined
+                if (typeof listed === 'string') return listed
+                return inheritedPermissionFor(workspace)
+              },
             }
           } catch (error) {
             debug('写诊断标记失败', error)
@@ -292,23 +714,25 @@
             } catch (error) {
               debug('清诊断标记失败', error)
             }
+            // 顺带清掉还挂着的提示条，避免卸载后残留。
+            try {
+              const host = typeof document === 'undefined' ? undefined : noticeHost(document)
+              if (host && typeof host.remove === 'function') host.remove()
+            } catch (error) {
+              debug('清提示容器失败', error)
+            }
           }, 'workspace-mode: restore session create')
 
           // ── 兜底：旧空白回填 ───────────────────────────────────────────────
-          const handled = new Set()
 
           const backfill = () => {
-            if (disposed || !roster.ready) return
+            if (disposed) return
             const listState = sessions.list.getSnapshot()
             const workspaceState = workspaces.list.getSnapshot()
             const entry = Object.values(listState.byId).find(
               (row) => row.blank && ((row.retainedBy && row.retainedBy.mainView) || 0) > 0,
             )
-            if (!entry || handled.has(entry.id)) return
-            handled.add(entry.id)
-            const listed = presetOf(entry.id)
-            // 已经带着非默认模式（用户手选，或本插件刚注入）就不动。
-            if (typeof listed === 'string' && listed !== roster.defaultId) return
+            if (!entry || !entry.id) return
             const workspace =
               workspaceOf({ cwd: entry.cwd }, workspaceState) ||
               (Array.isArray(workspaceState.items)
@@ -317,9 +741,33 @@
                   )
                 : undefined)
             if (!workspace) return
-            const inherited = inheritedFor(workspace)
-            if (!inherited || inherited === roster.defaultId) return
-            presetsRemote.select(entry.id, inherited).catch((error) => debug('回填被拒', error))
+
+            // 模式：已经带着非默认值（用户手选，或本插件刚注入）就不动。
+            // 回填本身的对象就是「已存在的空白」= 复用，按用户 2026-11-14 的规矩
+            // 一律不弹提示（值会直接显示在 chip 上）。
+            if (roster.ready && !handled.mode.has(entry.id)) {
+              handled.mode.add(entry.id)
+              const listed = presetOf(entry.id)
+              if (!(typeof listed === 'string' && listed !== roster.defaultId)) {
+                const inherited = inheritedFor(workspace)
+                if (inherited && inherited !== roster.defaultId) {
+                  presetsRemote.select(entry.id, inherited).catch((error) => debug('回填被拒', error))
+                }
+              }
+            }
+
+            // 权限：同一个判据——记录值不是全局默认才算用户手选过，
+            // 否则（含宿主创建时写入的默认值）就补一次。
+            if (OPTIONS.inheritPermissions && permCatalog.ready && !handled.permission.has(entry.id)) {
+              handled.permission.add(entry.id)
+              const listedPermission = permissionOf(entry.id)
+              if (!(typeof listedPermission === 'string' && listedPermission !== permCatalog.defaultPreset)) {
+                const inheritedPermission = inheritedPermissionFor(workspace)
+                if (inheritedPermission && inheritedPermission !== permCatalog.defaultPreset) {
+                  applyPermission(entry.id, inheritedPermission).catch((error) => debug('回填写权限失败', error))
+                }
+              }
+            }
           }
 
           /**
@@ -336,10 +784,50 @@
                   ready: true,
                   defaultId: (presets.find((preset) => preset.isDefault) || {}).id,
                   ids: new Set(usable.map((preset) => preset.id)),
+                  names: new Map(
+                    usable
+                      .filter((preset) => typeof preset.name === 'string' && preset.name !== '')
+                      .map((preset) => [preset.id, preset.name]),
+                  ),
                 }
                 backfill()
               })
               .catch((error) => debug('roster 读取失败', error))
+          }
+
+          /**
+           * 读一次权限目录；读不到就保持未就绪（不继承权限）。
+           *
+           * 只读 Remote（`permissionPresets/catalog`），写要靠 `/permission`。
+           * `defaultOptions` 是「能作为默认值」的子集，天然排除 `auto`
+           * （需要活的自动审查集成）与 `custom`（不对应任何预设），正是我们要的
+           * 候选集。
+           */
+          const loadPermissionCatalog = () => {
+            const catalogRemote = remoteOf('permissionPresets')
+            if (!catalogRemote || typeof catalogRemote.catalog !== 'function') {
+              debug('remote.permissionPresets 不可用，跳过权限继承')
+              return
+            }
+            Promise.resolve()
+              .then(() => catalogRemote.catalog())
+              .then((result) => {
+                if (disposed || !result || !result.ok) return
+                const catalog = result.value || {}
+                const options = Array.isArray(catalog.defaultOptions) ? catalog.defaultOptions : []
+                permCatalog = {
+                  ready: true,
+                  defaultPreset: typeof catalog.defaultPreset === 'string' ? catalog.defaultPreset : undefined,
+                  values: new Set(options.map((option) => option.value)),
+                  names: new Map(
+                    options
+                      .filter((option) => typeof option.name === 'string' && option.name !== '')
+                      .map((option) => [option.value, option.name]),
+                  ),
+                }
+                backfill()
+              })
+              .catch((error) => debug('权限目录读取失败', error))
           }
 
           ctx.effect(() => {
@@ -350,6 +838,7 @@
               offs.push(
                 ctx.on('connection/reset', () => {
                   loadRoster()
+                  loadPermissionCatalog()
                   backfill()
                 }),
               )
@@ -359,9 +848,11 @@
                 ctx.remote.$on('settings/document-updated', (namespace) => {
                   if (namespace === PRESET_SETTINGS_NS) loadRoster()
                 }),
+                ctx.remote.$on('permission-presets/catalog-changed', () => loadPermissionCatalog()),
               )
             }
             loadRoster()
+            loadPermissionCatalog()
             backfill()
             return () => {
               for (const off of offs) {
@@ -374,8 +865,21 @@
             }
           }, 'workspace-mode: preset roster and backfill')
         },
-        /** 探针入口：纯函数，浏览器里不消费。 */
-        __test: { pickInherited, collectSamples, workspaceOf, OPTIONS },
+        /** 探针入口：纯函数与纯 DOM 提示层，浏览器里不消费。 */
+        __test: {
+          pickInherited,
+          collectSamples,
+          collectPermissionSamples,
+          workspaceOf,
+          permissionLabel,
+          presetLabel,
+          modeNotice,
+          permissionNotice,
+          showNotice,
+          OPTIONS,
+          TOAST_HOLD_MS,
+          TOAST_FADE_MS,
+        },
       }
     },
   })
