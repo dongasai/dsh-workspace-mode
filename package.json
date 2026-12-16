@@ -1,7 +1,6 @@
 {
   "name": "@dongasai/dsh-workspace-mode",
   "version": "0.2.0",
-  "private": true,
   "license": "MIT",
   "author": "dongasai",
   "repository": {
@@ -42,5 +41,17 @@
         "@deepseek-ai/dsh-client-ui-agent-preset"
       ]
     }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "workspace",
+    "agent-preset",
+    "model"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   }
 }
