@@ -3,10 +3,10 @@
  *
  * **工作区模式继承 —— 浏览器半边**
  *
- * 目标：打开工作区、新会话窗口出现时，模式控件（Agent 预设 chip）与权限控件
- * （权限 chip）默认选中的是该工作区最近会话用的值，而不是 profile 全局默认。
+ * 目标：打开工作区、新会话窗口出现时，模式控件（Agent 预设 chip）、权限控件
+ * （权限 chip）与模型控件默认选中的是该工作区最近会话用的值，而不是 profile 全局默认。
  *
- * 两条路径：
+ * 三条路径：
  *
  * 1. **模式：包装 `ctx.sessions.create` 传 `agentPreset`。** 官方 Web 端新建会话只有
  *    这一条链路：`uiWorkspace.startSession/openWorkspace → connectBlank →
@@ -20,17 +20,20 @@
  *    `permission/preset` + `sandbox/mode` + `approval/policy`。命令在 `create` 兑现
  *    之后才发（此时 agent 已物化，`commands/execute` 是 agent 作用域）。代价是权限
  *    chip 可能先显示全局默认、随即变成继承值（模式没有这个闪烁）。
- * 3. **兜底：旧空白回填。** 插件装上之前就存在的空白、以及重启时按记录恢复的
- *    默认空白，创建时注入管不到，用官方同一条 `remote.agentPresets.select`
- *    与 `/permission` 各补一次（每个 blank 每页一次）。
+ * 3. **模型：创建返回后调 `remote.session.selectModel`。** 模型同样不在创建请求里，
+ *    只能在 `create` 兑现后通过 session controller 的 selectModel remote 写入；chip
+ *    可能先显示全局默认、随即变成继承值。
+ * 4. **兜底：旧空白回填。** 插件装上之前就存在的空白、以及重启时按记录恢复的
+ *    默认空白，创建时注入管不到，用官方同一条 `remote.agentPresets.select`、
+ *    `/permission` 与 `remote.session.selectModel` 各补一次（每个 blank 每页一次）。
  *
  * 约束：
  *
  * - 不碰 `conversation.hero.agentPreset` 槽位（单槽、官方已占，自注册即影子 UI）。
  * - 显式传了 `agentPreset` 的调用方一律透传（创造模式入口、自动指派等）。
- * - 用户在工作区里手选过模式 / 权限的空白，复用时保留记录值，不覆盖。
- * - 自动选中的值会弹一行 3 秒提示（`已经自动选择 xx模式` / `已经自动选择 xx 权限`）；
- *   提示只给新建会话，复用已有空白一律不弹。
+ * - 用户在工作区里手选过模式 / 权限 / 模型的空白，复用时保留记录值，不覆盖。
+ * - 自动选中的值会弹一行 3 秒提示（`已经自动选择 xx模式` / `已经自动选择 xx 权限` /
+ *   `已经自动选择 模型供应商xxx，模型xxx`）；提示只给新建会话，复用已有空白一律不弹。
  * - 卸载时还原 `create` 并清掉提示条；探针覆盖透传、还原、写命令与回填次数。
  */
 ;(() => {
@@ -60,6 +63,10 @@
     inheritPermissions: true,
     /** 不参与权限继承的预设值（如 `danger-full-access` 想留人工确认就填进来）。 */
     excludePermissions: [],
+    /** 是否连带继承模型（创建返回后调 `remote.session.selectModel`）。 */
+    inheritModels: true,
+    /** 不参与模型继承的取值，格式 `provider/model`（如 `openai/gpt-4o`）。 */
+    excludeModels: [],
   }
 
   /**
@@ -132,6 +139,61 @@
    */
   function permissionNotice(label) {
     return `已经自动选择 ${label.indexOf('权限') === -1 ? `${label}权限` : label}`
+  }
+
+  /**
+   * 模型选择的稳定键，用于样本去重/比较/排除。
+   * @param selection - `{ provider, model, reasoningEffort? }`。
+   * @returns 稳定字符串键；无效输入返回空串。
+   */
+  function modelKey(selection) {
+    if (!selection || typeof selection.provider !== 'string' || typeof selection.model !== 'string') return ''
+    if (selection.provider === '' || selection.model === '') return ''
+    const effort = typeof selection.reasoningEffort === 'string' ? selection.reasoningEffort : ''
+    return `${selection.provider}\0${selection.model}\0${effort}`
+  }
+
+  /**
+   * 比较两个模型选择是否相同（provider + model + reasoningEffort）。
+   * @param a - 选择 A。
+   * @param b - 选择 B。
+   * @returns 相同返回 true。
+   */
+  function sameModelSelection(a, b) {
+    const ka = modelKey(a)
+    const kb = modelKey(b)
+    return ka !== '' && ka === kb
+  }
+
+  /**
+   * 从模型目录里解析供应商/模型展示名。
+   * @param selection - `{ provider, model }`。
+   * @param catalog - 模型目录快照（`{ groups }`）。
+   * @returns `{ providerName, modelName }`。
+   */
+  function modelDisplay(selection, catalog) {
+    const provider = selection && typeof selection.provider === 'string' ? selection.provider : ''
+    const model = selection && typeof selection.model === 'string' ? selection.model : ''
+    const groups = catalog && Array.isArray(catalog.groups) ? catalog.groups : []
+    const group = groups.find((item) => item && item.id === provider)
+    const providerName = group && typeof group.name === 'string' && group.name !== ''
+      ? (group.id === 'deepseek-account' ? 'DeepSeek 账号' : group.name)
+      : provider
+    const models = group && Array.isArray(group.models) ? group.models : []
+    const entry = models.find((item) => item && item.id === model)
+    const modelName = entry && typeof entry.name === 'string' && entry.name !== '' ? entry.name : model
+    return { providerName, modelName }
+  }
+
+  /**
+   * 模型提示文案。
+   * @param selection - 继承的模型选择。
+   * @param catalog - 模型目录快照。
+   * @returns 提示文案。
+   */
+  function modelNotice(selection, catalog) {
+    const { providerName, modelName } = modelDisplay(selection, catalog)
+    return `已经自动选择 模型供应商${providerName}，模型${modelName}`
   }
 
   /**
@@ -347,6 +409,47 @@
   }
 
   /**
+   * 收集一个工作区里参与模型统计的会话。
+   *
+   * 读 `projectionValues.modelSelection.next`（显式选择）；`next` 为 null 表示
+   * 会话跟随初始/默认路由，不算手选，不参与继承投票。返回形状复用投票实现：
+   * `preset` 槽位装稳定的模型键，`selection` 保留完整选择供写回。
+   * @param workspace - 工作区行（`{ sessionIds }`）。
+   * @param listState - 客户端会话列表快照（`{ byId }`）。
+   * @param archived - 归档会话 id 集合。
+   * @param includeArchived - 归档会话是否参与。
+   * @returns 按 updatedAt 降序的 `{ id, preset, selection, updatedAt }` 数组。
+   */
+  function collectModelSamples(workspace, listState, archived, includeArchived) {
+    const out = []
+    const sessionIds = workspace && Array.isArray(workspace.sessionIds) ? workspace.sessionIds : []
+    for (const id of sessionIds) {
+      const row = listState && listState.byId ? listState.byId[id] : undefined
+      if (!row || row.blank) continue
+      if (row.origin === 'subagent') continue
+      if (!includeArchived && archived && archived.has(id)) continue
+      const modelSelection = row.projectionValues && row.projectionValues.modelSelection
+      const next = modelSelection && modelSelection.next
+      const key = modelKey(next)
+      if (key === '') continue
+      out.push({
+        id,
+        preset: key,
+        selection: {
+          provider: next.provider,
+          model: next.model,
+          ...(typeof next.reasoningEffort === 'string' && next.reasoningEffort !== ''
+            ? { reasoningEffort: next.reasoningEffort }
+            : {}),
+        },
+        updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : 0,
+      })
+    }
+    out.sort((a, b) => b.updatedAt - a.updatedAt)
+    return out
+  }
+
+  /**
    * 创建请求 → 工作区行：workspaceId 优先，其次 cwd 与登记路径精确相等。
    * @param request - `sessions.create` 的请求。
    * @param workspaceState - 客户端工作区快照（`{ items }`）。
@@ -436,16 +539,27 @@
             values: new Set(),
             names: new Map(),
           }
+          /**
+           * 模型目录快照：默认模型、可用模型键集合与目录本体（用于展示名解析）。
+           */
+          let modelCatalog = {
+            ready: false,
+            defaultSelection: undefined,
+            keys: new Set(),
+            catalog: undefined,
+          }
           /** 发出的 `/permission` 写命令次数（诊断用）。 */
           let permissionWrites = 0
+          /** 发出的 `session/selectModel` 写次数（诊断用）。 */
+          let modelWrites = 0
           /**
-           * 回填「做过就记下」的集合，模式与权限各一份。
+           * 回填「做过就记下」的集合，模式、权限与模型各一份。
            *
-           * 分开是因为 roster 与权限目录是两条独立的异步读取，先后到达；用一个
+           * 分开是因为 roster/权限目录/模型目录是独立异步读取，先后到达；用一个
            * 集合会让先到的路径把后到的路径一并锁死。声明放在最前面（`create`
            * 与 `backfill` 都要用）。
            */
-          const handled = { mode: new Set(), permission: new Set() }
+          const handled = { mode: new Set(), permission: new Set(), model: new Set() }
 
           /**
            * 读一个会话当前记录的预设。
@@ -471,6 +585,25 @@
           }
 
           /**
+           * 读一个会话当前记录的显式模型选择（`next`）。
+           * @param sessionId - 会话 id。
+           * @returns 模型选择对象，或 undefined（跟随默认/初始路由）。
+           */
+          const modelOf = (sessionId) => {
+            const row = sessions.list.getSnapshot().byId[sessionId]
+            const modelSelection = row && row.projectionValues && row.projectionValues.modelSelection
+            const next = modelSelection && modelSelection.next
+            return modelKey(next) !== '' ? next : undefined
+          }
+
+          /**
+           * 判断模型选择是否等于当前目录默认值。
+           * @param selection - 模型选择。
+           * @returns 是默认值返回 true。
+           */
+          const isDefaultModel = (selection) => sameModelSelection(selection, modelCatalog.defaultSelection)
+
+          /**
            * 算一个工作区要继承的权限预设。
            *
            * 投票逻辑与模式完全一致（同一份 `pickInherited`），只是样本来自
@@ -492,6 +625,29 @@
               excludePresets: OPTIONS.excludePermissions,
               roster: permCatalog.values,
             })
+          }
+
+          /**
+           * 算一个工作区要继承的模型选择。
+           * @param workspace - 工作区行。
+           * @returns 继承的模型选择对象，或 undefined。
+           */
+          const inheritedModelFor = (workspace) => {
+            if (!OPTIONS.inheritModels || !modelCatalog.ready) return undefined
+            const workspaceState = workspaces.list.getSnapshot()
+            const listState = sessions.list.getSnapshot()
+            const archived = new Set(workspaceState.archivedSessionIds || [])
+            const samples = collectModelSamples(workspace, listState, archived, OPTIONS.includeArchived)
+            const winner = pickInherited(samples, {
+              window: OPTIONS.window,
+              strategy: OPTIONS.strategy,
+              minSamples: OPTIONS.minSamples,
+              excludePresets: OPTIONS.excludeModels,
+              roster: modelCatalog.keys,
+            })
+            if (!winner) return undefined
+            const sample = samples.find((item) => item.preset === winner)
+            return sample ? sample.selection : undefined
           }
 
           /**
@@ -535,6 +691,46 @@
               })
               .catch((error) => {
                 debug('权限写入抛错', error)
+                return false
+              })
+          }
+
+          /**
+           * 把继承的模型选择写到刚建好的会话上。
+           * @param sessionId - 目标会话。
+           * @param selection - 模型选择 `{ provider, model, reasoningEffort? }`。
+           * @returns 写入是否成功。
+           */
+          const applyModel = (sessionId, selection) => {
+            if (typeof sessionId !== 'string' || sessionId === '') return Promise.resolve(false)
+            const key = modelKey(selection)
+            if (key === '') return Promise.resolve(false)
+            const sessionRemote = remoteOf('session')
+            if (!sessionRemote || typeof sessionRemote.selectModel !== 'function') {
+              debug('remote.session.selectModel 不可用，跳过模型继承')
+              return Promise.resolve(false)
+            }
+            modelWrites += 1
+            return Promise.resolve()
+              .then(() =>
+                sessionRemote.selectModel({
+                  sessionId,
+                  provider: selection.provider,
+                  model: selection.model,
+                  ...(typeof selection.reasoningEffort === 'string' && selection.reasoningEffort !== ''
+                    ? { reasoningEffort: selection.reasoningEffort }
+                    : {}),
+                }),
+              )
+              .then((result) => {
+                if (!result || !result.ok) {
+                  debug('模型写入被拒', result && result.error)
+                  return false
+                }
+                return true
+              })
+              .catch((error) => {
+                debug('模型写入抛错', error)
                 return false
               })
           }
@@ -622,19 +818,47 @@
               showNotice(modeNotice(presetLabel(autoMode, roster.names)))
             }
             if (!workspace || typeof sessionId !== 'string' || sessionId === '') return result
-            // 复用空白且它记录着非默认权限 → 用户手选过，不覆盖。
-            // 注意不能拿「新会话的权限」当判据：宿主 `pinInitialPermission` 在创建时
-            // 就把全局默认写进去了，那永远是个具体值。
-            const reused = request && request.sessionId !== undefined ? permissionOf(request.sessionId) : undefined
-            if (typeof reused === 'string' && reused !== permCatalog.defaultPreset) return result
-            // 兜底路径刚给这个空白写过，就别再发一遍同一条命令。
-            if (handled.permission.has(sessionId)) return result
-            const inheritedPermission = inheritedPermissionFor(workspace)
-            if (!inheritedPermission || inheritedPermission === permCatalog.defaultPreset) return result
-            const written = await applyPermission(sessionId, inheritedPermission)
-            // 记一笔：兜底路径别对同一个会话再发一遍。
-            handled.permission.add(sessionId)
-            if (written && announcing) showNotice(permissionNotice(permissionLabel(inheritedPermission, permCatalog.names)))
+
+            const writes = []
+
+            // ── 权限继承 ──
+            const reusedPermission =
+              request && request.sessionId !== undefined ? permissionOf(request.sessionId) : undefined
+            const permissionHandPicked =
+              typeof reusedPermission === 'string' && reusedPermission !== permCatalog.defaultPreset
+            if (!permissionHandPicked && !handled.permission.has(sessionId)) {
+              const inheritedPermission = inheritedPermissionFor(workspace)
+              if (inheritedPermission && inheritedPermission !== permCatalog.defaultPreset) {
+                writes.push(
+                  applyPermission(sessionId, inheritedPermission).then((written) => {
+                    handled.permission.add(sessionId)
+                    if (written && announcing) {
+                      showNotice(permissionNotice(permissionLabel(inheritedPermission, permCatalog.names)))
+                    }
+                  }),
+                )
+              }
+            }
+
+            // ── 模型继承 ──
+            const reusedModel =
+              request && request.sessionId !== undefined ? modelOf(request.sessionId) : undefined
+            const modelHandPicked = reusedModel !== undefined && !isDefaultModel(reusedModel)
+            if (!modelHandPicked && !handled.model.has(sessionId)) {
+              const inheritedModel = inheritedModelFor(workspace)
+              if (inheritedModel && !isDefaultModel(inheritedModel)) {
+                writes.push(
+                  applyModel(sessionId, inheritedModel).then((written) => {
+                    handled.model.add(sessionId)
+                    if (written && announcing) {
+                      showNotice(modelNotice(inheritedModel, modelCatalog.catalog))
+                    }
+                  }),
+                )
+              }
+            }
+
+            if (writes.length > 0) await Promise.all(writes)
             return result
           }
           let wrapped = false
@@ -661,10 +885,14 @@
               get permissionWrites() {
                 return permissionWrites
               },
-              /** 两个附加 Remote 命名空间是否接上了（权限那一路的前置条件）。 */
+              get modelWrites() {
+                return modelWrites
+              },
+              /** 附加 Remote 命名空间是否接上了（权限/模型那一路的前置条件）。 */
               remotes: () => ({
                 commands: typeof (remoteOf('commands') || {}).execute === 'function',
                 permissionPresets: typeof (remoteOf('permissionPresets') || {}).catalog === 'function',
+                session: typeof (remoteOf('session') || {}).selectModel === 'function',
               }),
               roster: () => ({
                 ready: roster.ready,
@@ -676,6 +904,11 @@
                 defaultPreset: permCatalog.defaultPreset,
                 values: Array.from(permCatalog.values),
               }),
+              models: () => ({
+                ready: modelCatalog.ready,
+                defaultSelection: modelCatalog.defaultSelection,
+                keys: Array.from(modelCatalog.keys),
+              }),
               workspaces: () => {
                 const state = workspaces.list.getSnapshot()
                 return (state.items || []).map((item) => ({
@@ -684,6 +917,7 @@
                   title: item.title,
                   inherited: inheritedFor(item),
                   inheritedPermission: inheritedPermissionFor(item),
+                  inheritedModel: inheritedModelFor(item),
                 }))
               },
               preview: (request) => choose(request),
@@ -694,6 +928,14 @@
                 const listed = request && request.sessionId !== undefined ? permissionOf(request.sessionId) : undefined
                 if (typeof listed === 'string') return listed
                 return inheritedPermissionFor(workspace)
+              },
+              /** 预览一次创建会落下的模型（不会真的写）。 */
+              previewModel: (request) => {
+                const workspace = workspaceOf(request, workspaces.list.getSnapshot())
+                if (!workspace) return undefined
+                const listed = request && request.sessionId !== undefined ? modelOf(request.sessionId) : undefined
+                if (listed && !isDefaultModel(listed)) return listed
+                return inheritedModelFor(workspace)
               },
             }
           } catch (error) {
@@ -768,6 +1010,18 @@
                 }
               }
             }
+
+            // 模型：next 非空且不是默认 = 用户手选过；否则补一次。
+            if (OPTIONS.inheritModels && modelCatalog.ready && !handled.model.has(entry.id)) {
+              handled.model.add(entry.id)
+              const listedModel = modelOf(entry.id)
+              if (!(listedModel && !isDefaultModel(listedModel))) {
+                const inheritedModel = inheritedModelFor(workspace)
+                if (inheritedModel && !isDefaultModel(inheritedModel)) {
+                  applyModel(entry.id, inheritedModel).catch((error) => debug('回填写模型失败', error))
+                }
+              }
+            }
           }
 
           /**
@@ -830,6 +1084,51 @@
               .catch((error) => debug('权限目录读取失败', error))
           }
 
+          /**
+           * 读一次模型目录；读不到就保持未就绪（不继承模型）。
+           */
+          const loadModelCatalog = () => {
+            const sessionRemote = remoteOf('session')
+            if (!sessionRemote || typeof sessionRemote.modelCatalog !== 'function') {
+              debug('remote.session.modelCatalog 不可用，跳过模型继承')
+              return
+            }
+            Promise.resolve()
+              .then(() => sessionRemote.modelCatalog())
+              .then((result) => {
+                if (disposed || !result || !result.ok) return
+                const catalog = result.value || {}
+                const groups = Array.isArray(catalog.groups) ? catalog.groups : []
+                const keys = new Set()
+                for (const group of groups) {
+                  const models = Array.isArray(group && group.models) ? group.models : []
+                  for (const model of models) {
+                    if (group && typeof group.id === 'string' && typeof model.id === 'string') {
+                      keys.add(`${group.id}\0${model.id}\0`)
+                      const reasoning = model.reasoning
+                      const efforts = reasoning && Array.isArray(reasoning.efforts) ? reasoning.efforts : []
+                      for (const effort of efforts) {
+                        if (effort && typeof effort.id === 'string' && effort.id !== '') {
+                          keys.add(`${group.id}\0${model.id}\0${effort.id}`)
+                        }
+                      }
+                    }
+                  }
+                }
+                const defaultSelection = catalog.default && modelKey(catalog.default) !== '' ? catalog.default : undefined
+                // 默认值也应可继承（虽然继承默认值本身是 no-op，但作为候选集成员是合理的）。
+                if (defaultSelection) keys.add(modelKey(defaultSelection))
+                modelCatalog = {
+                  ready: true,
+                  defaultSelection,
+                  keys,
+                  catalog,
+                }
+                backfill()
+              })
+              .catch((error) => debug('模型目录读取失败', error))
+          }
+
           ctx.effect(() => {
             const offs = []
             const stop = sessions.list.subscribe(() => backfill())
@@ -839,6 +1138,7 @@
                 ctx.on('connection/reset', () => {
                   loadRoster()
                   loadPermissionCatalog()
+                  loadModelCatalog()
                   backfill()
                 }),
               )
@@ -849,10 +1149,13 @@
                   if (namespace === PRESET_SETTINGS_NS) loadRoster()
                 }),
                 ctx.remote.$on('permission-presets/catalog-changed', () => loadPermissionCatalog()),
+                ctx.remote.$on('llm/models-updated', () => loadModelCatalog()),
+                ctx.remote.$on('llm/adapters-updated', () => loadModelCatalog()),
               )
             }
             loadRoster()
             loadPermissionCatalog()
+            loadModelCatalog()
             backfill()
             return () => {
               for (const off of offs) {
@@ -870,11 +1173,16 @@
           pickInherited,
           collectSamples,
           collectPermissionSamples,
+          collectModelSamples,
           workspaceOf,
           permissionLabel,
           presetLabel,
           modeNotice,
           permissionNotice,
+          modelKey,
+          sameModelSelection,
+          modelDisplay,
+          modelNotice,
           showNotice,
           OPTIONS,
           TOAST_HOLD_MS,

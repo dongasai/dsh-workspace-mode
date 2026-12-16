@@ -49,29 +49,37 @@ const {
   presetLabel,
   modeNotice,
   permissionNotice,
+  modelKey,
+  sameModelSelection,
+  modelDisplay,
+  modelNotice,
   showNotice,
   OPTIONS,
   TOAST_HOLD_MS,
   TOAST_FADE_MS,
+  collectModelSamples,
 } = plugin.__test
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 /**
- * 假 ctx + 可观察的 create / select / 命令写入。
+ * 假 ctx + 可观察的 create / select / 命令写入 / 模型写入。
  * @param options - `presets`（Agent 预设 roster）、`defaultId`、
- *   `permissionCatalog`（权限目录，默认给三档官方预设）。
+ *   `permissionCatalog`（权限目录）、`modelCatalog`（模型目录）。
  */
-function harness({ presets, defaultId = 'standard', permissionCatalog } = {}) {
+function harness({ presets, defaultId = 'standard', permissionCatalog, modelCatalog } = {}) {
   const calls = []
   const selects = []
   const commands = []
+  const modelSelects = []
   const listeners = []
   const listState = { byId: {}, ids: [] }
   const workspaceState = { items: [], archivedSessionIds: [] }
   const effects = []
   let commandOk = true
   let commandThrows = false
+  let modelOk = true
+  let modelThrows = false
   const sessions = {
     create(request) {
       calls.push(request)
@@ -118,6 +126,15 @@ function harness({ presets, defaultId = 'standard', permissionCatalog } = {}) {
       { value: 'auto', name: 'auto' },
     ],
   }
+  const defaultModelCatalog = {
+    default: { provider: 'p1', model: 'm1' },
+    routableProviders: ['p1', 'p2'],
+    groups: [
+      { id: 'p1', name: 'Provider1', models: [{ id: 'm1', name: 'Model1' }, { id: 'm2', name: 'Model2' }] },
+      { id: 'p2', name: 'Provider2', models: [{ id: 'm3', name: 'Model3' }] },
+    ],
+    failures: [],
+  }
   const permissionRemote = {
     catalog: async () => ({ ok: true, value: permissionCatalog === undefined ? defaultCatalog : permissionCatalog }),
   }
@@ -129,6 +146,19 @@ function harness({ presets, defaultId = 'standard', permissionCatalog } = {}) {
       return { ok: true, value: { commandId: 'c1', result: { kind: 'success', text: 'preset' } } }
     },
   }
+  const sessionRemote = {
+    modelCatalog: async () => ({
+      ok: true,
+      value: modelCatalog === undefined ? defaultModelCatalog : modelCatalog,
+    }),
+    selectModel: async (request) => {
+      // request 来自 vm realm，拷贝成主 realm 纯对象，避免 deepStrictEqual 原型不匹配。
+      modelSelects.push(JSON.parse(JSON.stringify(request)))
+      if (modelThrows) throw new Error('boom')
+      if (!modelOk) return { ok: false, error: { code: 'x', message: 'nope' } }
+      return { ok: true, value: { selected: { provider: request.provider, model: request.model } } }
+    },
+  }
   const ctx = {
     sessions,
     workspaces,
@@ -136,6 +166,7 @@ function harness({ presets, defaultId = 'standard', permissionCatalog } = {}) {
       agentPresets: presetsRemote,
       permissionPresets: permissionRemote,
       commands: commandsRemote,
+      session: sessionRemote,
       $on: () => () => {},
     },
     on: () => () => {},
@@ -149,6 +180,7 @@ function harness({ presets, defaultId = 'standard', permissionCatalog } = {}) {
         'remote.commands': commandsRemote,
         'remote.permissionPresets': permissionRemote,
         'remote.agentPresets': presetsRemote,
+        'remote.session': sessionRemote,
       }
       return services[name]
     },
@@ -167,6 +199,7 @@ function harness({ presets, defaultId = 'standard', permissionCatalog } = {}) {
     calls,
     selects,
     commands,
+    modelSelects,
     listeners,
     listState,
     workspaceState,
@@ -176,6 +209,12 @@ function harness({ presets, defaultId = 'standard', permissionCatalog } = {}) {
     },
     setCommandThrows: (value) => {
       commandThrows = value
+    },
+    setModelOk: (value) => {
+      modelOk = value
+    },
+    setModelThrows: (value) => {
+      modelThrows = value
     },
   }
 }
@@ -194,6 +233,9 @@ function seedWorkspace(h, { workspaceId = 'w1', path = '/p', sessions = [] } = {
       projectionValues: {
         agentPreset: session.preset,
         ...session.permission === undefined ? {} : { permissions: { currentValue: session.permission } },
+        ...session.model === undefined
+          ? {}
+          : { modelSelection: { lastUsed: session.model, next: session.model } },
       },
     }
     h.listState.ids.push(session.id)
@@ -201,7 +243,7 @@ function seedWorkspace(h, { workspaceId = 'w1', path = '/p', sessions = [] } = {
 }
 
 /** 塞一个当前空白会话（默认 mainView 持有）。 */
-function seedBlank(h, { id = 'b1', path = '/p', preset = 'standard', permission, retainedBy } = {}) {
+function seedBlank(h, { id = 'b1', path = '/p', preset = 'standard', permission, model, retainedBy } = {}) {
   h.listState.byId[id] = {
     id,
     blank: true,
@@ -211,6 +253,7 @@ function seedBlank(h, { id = 'b1', path = '/p', preset = 'standard', permission,
     projectionValues: {
       agentPreset: preset,
       ...permission === undefined ? {} : { permissions: { currentValue: permission } },
+      ...model === undefined ? {} : { modelSelection: { lastUsed: model, next: model } },
     },
   }
   h.listState.ids.push(id)
@@ -399,6 +442,37 @@ check('模式标签与文案', () => {
   assert.equal(modeNotice('标准模式'), '已经自动选择 标准模式')
 })
 
+check('模型键、比较与文案', () => {
+  assert.equal(modelKey({ provider: 'p1', model: 'm1' }), 'p1\0m1\0')
+  assert.equal(modelKey({ provider: 'p1', model: 'm1', reasoningEffort: 'high' }), 'p1\0m1\0high')
+  assert.equal(modelKey(null), '')
+  assert.equal(sameModelSelection({ provider: 'p1', model: 'm1' }, { provider: 'p1', model: 'm1' }), true)
+  assert.equal(sameModelSelection({ provider: 'p1', model: 'm1' }, { provider: 'p1', model: 'm2' }), false)
+  const catalog = {
+    groups: [
+      { id: 'p1', name: 'Provider1', models: [{ id: 'm1', name: 'Model1' }] },
+      { id: 'deepseek-account', name: 'DeepSeek Account', models: [{ id: 'chat', name: 'DeepSeek Chat' }] },
+    ],
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(modelDisplay({ provider: 'p1', model: 'm1' }, catalog))), { providerName: 'Provider1', modelName: 'Model1' })
+  assert.deepEqual(JSON.parse(JSON.stringify(modelDisplay({ provider: 'deepseek-account', model: 'chat' }, catalog))), { providerName: 'DeepSeek 账号', modelName: 'DeepSeek Chat' })
+  assert.equal(modelNotice({ provider: 'p1', model: 'm1' }, catalog), '已经自动选择 模型供应商Provider1，模型Model1')
+})
+
+check('collectModelSamples 只取 next 且过滤空白/子代理/归档', () => {
+  const workspace = { sessionIds: ['s1', 's2', 's3', 's4'] }
+  const listState = {
+    byId: {
+      s1: { id: 's1', blank: false, updatedAt: 4, projectionValues: { modelSelection: { next: { provider: 'p1', model: 'm2' } } } },
+      s2: { id: 's2', blank: true, updatedAt: 9, projectionValues: { modelSelection: { next: { provider: 'p1', model: 'm2' } } } },
+      s3: { id: 's3', blank: false, origin: 'subagent', updatedAt: 8, projectionValues: { modelSelection: { next: { provider: 'p1', model: 'm2' } } } },
+      s4: { id: 's4', blank: false, updatedAt: 2, projectionValues: { modelSelection: { next: null, lastUsed: { provider: 'p1', model: 'm1' } } } },
+    },
+  }
+  const samples = collectModelSamples(workspace, listState, new Set(), false)
+  assert.deepEqual(Array.from(samples, (s) => [s.id, s.preset]), [['s1', 'p1\0m2\0']])
+})
+
 check('新建会话写 /permission 继承值', async () => {
   const h = harness()
   seedWorkspace(h, {
@@ -572,6 +646,91 @@ check('inheritPermissions=false 关掉整条权限路径', async () => {
     assert.deepEqual(h.commands, [])
   } finally {
     OPTIONS.inheritPermissions = previous
+  }
+})
+
+// ── 模型继承 ──────────────────────────────────────────────────────────────
+check('新建会话写 selectModel 继承值', async () => {
+  const h = harness()
+  seedWorkspace(h, {
+    sessions: [{ id: 's1', preset: 'cordis', model: { provider: 'p1', model: 'm2' } }],
+  })
+  plugin.apply(h.ctx)
+  await tick()
+  await h.sessions.create({ workspaceId: 'w1' })
+  assert.deepEqual(h.modelSelects, [{ sessionId: 'created', provider: 'p1', model: 'm2' }])
+})
+
+check('模型继承值等于全局默认时不写', async () => {
+  const h = harness()
+  seedWorkspace(h, { sessions: [{ id: 's1', preset: 'cordis', model: { provider: 'p1', model: 'm1' } }] })
+  plugin.apply(h.ctx)
+  await tick()
+  await h.sessions.create({ workspaceId: 'w1' })
+  assert.deepEqual(h.modelSelects, [])
+})
+
+check('复用空白手选过模型不覆盖', async () => {
+  const h = harness()
+  seedWorkspace(h, { sessions: [{ id: 's1', preset: 'cordis', model: { provider: 'p1', model: 'm2' } }] })
+  seedBlank(h, { id: 'b1', preset: 'cordis', model: { provider: 'p2', model: 'm3' } })
+  plugin.apply(h.ctx)
+  await tick()
+  await h.sessions.create({ workspaceId: 'w1', sessionId: 'b1' })
+  assert.deepEqual(h.modelSelects, [])
+})
+
+check('复用空白模型停在全局默认时补继承值', async () => {
+  const h = harness()
+  seedWorkspace(h, { sessions: [{ id: 's1', preset: 'cordis', model: { provider: 'p1', model: 'm2' } }] })
+  seedBlank(h, { id: 'b1', preset: 'cordis', model: { provider: 'p1', model: 'm1' } })
+  plugin.apply(h.ctx)
+  await tick()
+  await h.sessions.create({ workspaceId: 'w1', sessionId: 'b1' })
+  assert.deepEqual(h.modelSelects, [{ sessionId: 'b1', provider: 'p1', model: 'm2' }])
+})
+
+check('模型写入失败不影响创建返回', async () => {
+  const h = harness()
+  h.setModelOk(false)
+  seedWorkspace(h, { sessions: [{ id: 's1', preset: 'cordis', model: { provider: 'p1', model: 'm2' } }] })
+  plugin.apply(h.ctx)
+  await tick()
+  const result = await h.sessions.create({ workspaceId: 'w1' })
+  assert.equal(result, 'created')
+})
+
+check('没有 remote.session.selectModel 时跳过模型继承', async () => {
+  const h = harness()
+  delete h.ctx.remote.session
+  h.ctx.get = (name) => {
+    const services = {
+      'remote.commands': h.ctx.remote.commands,
+      'remote.permissionPresets': h.ctx.remote.permissionPresets,
+      'remote.agentPresets': h.ctx.remote.agentPresets,
+    }
+    return services[name]
+  }
+  seedWorkspace(h, { sessions: [{ id: 's1', preset: 'cordis', model: { provider: 'p1', model: 'm2' } }] })
+  plugin.apply(h.ctx)
+  await tick()
+  const result = await h.sessions.create({ workspaceId: 'w1' })
+  assert.equal(result, 'created')
+  assert.deepEqual(h.modelSelects, [])
+})
+
+check('inheritModels=false 关掉整条模型路径', async () => {
+  const previous = OPTIONS.inheritModels
+  OPTIONS.inheritModels = false
+  try {
+    const h = harness()
+    seedWorkspace(h, { sessions: [{ id: 's1', model: { provider: 'p1', model: 'm2' } }] })
+    plugin.apply(h.ctx)
+    await tick()
+    await h.sessions.create({ workspaceId: 'w1' })
+    assert.deepEqual(h.modelSelects, [])
+  } finally {
+    OPTIONS.inheritModels = previous
   }
 })
 
@@ -795,6 +954,20 @@ check('写权限失败时不弹权限提示', async () => {
   }
 })
 
+check('自动选模型时弹出「已经自动选择 模型供应商xxx，模型xxx」', async () => {
+  const dom = installDom()
+  try {
+    const h = harness()
+    seedWorkspace(h, { sessions: [{ id: 's1', preset: 'cordis', model: { provider: 'p1', model: 'm2' } }] })
+    plugin.apply(h.ctx)
+    await tick()
+    await h.sessions.create({ workspaceId: 'w1' })
+    assert.deepEqual(dom.rows(), ['已经自动选择 创造模式', '已经自动选择 模型供应商Provider1，模型Model2'])
+  } finally {
+    dom.stop()
+  }
+})
+
 check('旧空白回填同时补模式与权限（手选过权限就不动）', async () => {
   const h = harness()
   seedWorkspace(h, { sessions: [{ id: 's1', preset: 'cordis', permission: 'read-only' }] })
@@ -866,6 +1039,28 @@ check('主路径写过之后不再重复写同一条 /permission', async () => {
   await h.sessions.create({ workspaceId: 'w1', sessionId: 'b1' })
   await h.sessions.create({ workspaceId: 'w1', sessionId: 'b1' })
   assert.equal(h.commands.length, 1, `期望只写一次，实际 ${h.commands.length} 次`)
+})
+
+check('旧空白模型停在全局默认时回填模型', async () => {
+  const h = harness()
+  seedWorkspace(h, { sessions: [{ id: 's1', preset: 'cordis', model: { provider: 'p1', model: 'm2' } }] })
+  seedBlank(h, { id: 'b1', preset: 'standard', model: { provider: 'p1', model: 'm1' } })
+  plugin.apply(h.ctx)
+  await tick()
+  await tick()
+  await tick()
+  assert.deepEqual(h.modelSelects, [{ sessionId: 'b1', provider: 'p1', model: 'm2' }])
+})
+
+check('主路径写过之后不再重复写同一条 selectModel', async () => {
+  const h = harness()
+  seedWorkspace(h, { sessions: [{ id: 's1', preset: 'cordis', model: { provider: 'p1', model: 'm2' } }] })
+  seedBlank(h, { id: 'b1', preset: 'cordis', model: { provider: 'p1', model: 'm1' }, retainedBy: {} })
+  plugin.apply(h.ctx)
+  await tick()
+  await h.sessions.create({ workspaceId: 'w1', sessionId: 'b1' })
+  await h.sessions.create({ workspaceId: 'w1', sessionId: 'b1' })
+  assert.equal(h.modelSelects.length, 1, `期望只写一次，实际 ${h.modelSelects.length} 次`)
 })
 
 // ── 跑 ────────────────────────────────────────────────────────────────────

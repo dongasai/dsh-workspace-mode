@@ -1,6 +1,6 @@
 {
   "name": "@dongasai/dsh-workspace-mode",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "author": "dongasai",
   "repository": {
@@ -8,10 +8,10 @@
     "url": "git+https://github.com/dongasai/dsh-workspace-mode.git"
   },
   "type": "module",
-  "description": "Workspace mode inheritance: a new session's Agent preset defaults to the mode its workspace's recent sessions used.",
+  "description": "Workspace mode inheritance: a new session's Agent preset, permission preset, and model default to what its workspace's recent sessions used.",
   "meta": {
     "title": "工作区模式继承",
-    "description": "新会话窗口默认选中该工作区最近会话用的 Agent 预设（模式），而不是全局默认；创建请求里直接带上继承值。"
+    "description": "新会话窗口默认选中该工作区最近会话用的 Agent 预设（模式）、权限预设与模型，而不是全局默认；创建请求里直接带上模式继承值，权限与模型在创建后写入。"
   },
   "icon": "./icon.svg",
   "exports": {
