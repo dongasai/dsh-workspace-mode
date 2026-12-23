@@ -13,6 +13,8 @@
 
 **提示只给新建会话**：请求里带 `sessionId` 就是复用已有空白，那种情况下 chip 上早就显示着值，一律不弹。复用空白真被补了继承值（如记录还是全局默认）也不弹——这是 2026-11-14 与用户的约定。
 
+> 本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
+
 ## 为什么
 
 新会话窗口的模式与权限都来自「这个空白会话记录的投影」；空白会话创建时如果调用方没指定，就用 profile 全局默认。于是同一个 profile 下，写代码的工作区和造插件的工作区只能共用一个默认值——尤其是权限，每个工作区里干的活儿不一样（有的要放开到完全权限，有的只想让看），却被迫每次都手动切。
@@ -126,7 +128,19 @@ winner  = 次数最多者；平票取其中最近的一个
 
 ## 装法
 
-推荐用 `plugin_manager` 的 `install_bundle`，target 指向本目录；它会写 profile 的 `dependencies` 与 `dsh.profile.bundles`。
+从 npm 安装（推荐）：
+
+```bash
+dsh plugin --profile web add @dongasai/dsh-workspace-mode
+```
+
+从 GitHub 源码安装：
+
+```bash
+dsh plugin --profile web add github:dongasai/dsh-workspace-mode
+```
+
+开发时也可以直接用 `plugin_manager` 的 `install_bundle`，target 指向本目录；它会写 profile 的 `dependencies` 与 `dsh.profile.bundles`。
 
 手工方式：在 `~/.dsh/profiles/web/package.json` 的 `dependencies` 加 `"@dongasai/dsh-workspace-mode": "link:/data/ai/dsh/dsh_workspace_mode"`，再把包名加进 `dsh.profile.bundles`，然后在 profile 目录装依赖。
 
