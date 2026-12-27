@@ -2,10 +2,10 @@
 
 | 项 | 值 |
 | --- | --- |
-| 版本 / npm | `0.3.0` / [`@dongasai/dsh-workspace-mode`](https://www.npmjs.com/package/@dongasai/dsh-workspace-mode) |
+| 版本 / npm | `0.4.0` / [`@dongasai/dsh-workspace-mode`](https://www.npmjs.com/package/@dongasai/dsh-workspace-mode) |
 | 形态 | 纯 Client：Host 半边只有空 `apply()`，行为全在 `client.js` |
 | 依赖 | 无：不 import 任何 Harness 包，不需要 React，零构建 |
-| 运行环境 | DSH Web（`engines.dsh: ^0.3.0-rc.2`） |
+| 运行环境 | DSH Web（`engines.dsh: >=0.3.0-rc.2 <0.5.0-0`） |
 | 生效 | 改 `client.js` 后刷新页面；改 `package.json` / `cordis.patch.yml` 后重启 `dsh web` |
 
 官方新建会话的模式、权限与模型默认都来自 profile 全局设置；同一个 profile 下，不同工作区只能共用一个默认值。本插件让**新会话窗口默认继承该工作区最近会话用过的 Agent 预设（模式）、权限预设与模型**。它只在浏览器端工作，不新增面板、Host 服务或模型工具。
@@ -45,25 +45,25 @@ DSH Web → 左侧栏**插件** → **添加插件** → 填入 `@dongasai/dsh-w
 #### 方式二：命令行 · npm / git 源（分发）
 
 ```bash
-# npm（推荐，当前 0.3.0）
+# npm（推荐，当前 0.4.0）
 dsh plugin --profile web add @dongasai/dsh-workspace-mode
 
 # 钉 npm 版本
-dsh plugin --profile web add @dongasai/dsh-workspace-mode@0.3.0
+dsh plugin --profile web add @dongasai/dsh-workspace-mode@0.4.0
 
 # GitHub 源码
 dsh plugin --profile web add github:dongasai/dsh-workspace-mode
 # 或
 dsh plugin --profile web add git+https://github.com/dongasai/dsh-workspace-mode.git
 # 钉 git 版本（URL 后加 #<tag>）
-dsh plugin --profile web add github:dongasai/dsh-workspace-mode#0.3
+dsh plugin --profile web add github:dongasai/dsh-workspace-mode#0.4
 ```
 
 `dsh plugin --profile <name> <pnpm args>` 把参数转发给该 profile 目录里的 pnpm。走 npm 或 git 装进来的是**副本**：之后改本仓库代码不影响已装的副本（想边改边用就走方式三）。
 
 - `--profile` **必填**（不写直接报 `required option '--profile <name> not specified'`）。
 - **必须带 `git+` 或 `github:` 前缀**。`git@github.com:owner/repo.git` 这种 scp 写法不会被认成 git spec，pnpm 会把它当路径，装出一条指向不存在目录的 `link:` 死链。
-- **钉版本**：URL 后加 `#`，tag / 分支 / commit 都行；本仓库当前 tag 是 `0.3`，对应 `package.json` 的 `0.3.0`——不带 `#` 则跟 `main` 走，每次装到的都可能是新代码。
+- **钉版本**：URL 后加 `#`，tag / 分支 / commit 都行；本仓库当前 tag 是 `0.4`，对应 `package.json` 的 `0.4.0`——不带 `#` 则跟 `main` 走，每次装到的都可能是新代码。
 - 手动改 `~/.dsh/profiles/web/package.json` 时，只加 `dependencies` 不够，还要把包名加进 `dsh.profile.bundles`（否则装了不挂载）；`dsh plugin add` 会自动同时写两处。
 - 本包没有任何构建步骤，`client.js` 是手写的浏览器 bundle，由 Host 直接读盘发出，不会遇到 pnpm 拦 `prepare` 的问题。
 
